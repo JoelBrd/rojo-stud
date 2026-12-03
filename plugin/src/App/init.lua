@@ -635,6 +635,11 @@ function App:onStudMarker(marker: Instance)
 		end
 		-- A connect works from any state, an error or a live session included.
 		if self.serveSession ~= nil then
+			-- A stopped session's thread parked on the diff dialog would wake at the next dialog's answer and apply
+			-- its stale diff, since ServeSession:stop doesn't end its initial sync; abort it now.
+			if self.state.appStatus == AppStatus.Confirming then
+				self.confirmationBindable:Fire("Abort")
+			end
 			self:endSession()
 		end
 		self.setHost(request.host)
@@ -643,6 +648,15 @@ function App:onStudMarker(marker: Instance)
 		self.studAbortReason = nil
 		self:writeStudStatus({ kind = "connecting", nonce = request.nonce })
 		self:startSession()
+		if self.serveSession == nil then
+			-- startSession gave up before making a session (another user holds the sync lock), so no Disconnected
+			-- event will clear the accept rule, and the human's next connect must not take it.
+			self.studRequest = nil
+			self:writeStudStatus({
+				kind = "refused",
+				error = "the connect didn't start: another user holds the sync lock",
+			})
+		end
 	else
 		local _, problem = StudSwitch.readClose(attributes)
 		if problem ~= nil then
@@ -791,6 +805,10 @@ function App:startSession()
 				text = "Connecting to session...",
 			})
 		elseif status == ServeSession.Status.Connected then
+			-- A stopped session whose initial sync was already past its diff can still finish it.
+			if self.serveSession ~= serveSession then
+				return
+			end
 			self.knownProjects[details] = true
 			self:setPriorSyncInfo(host, port, details)
 			self:setRunningConnectionInfo(baseUrl)
@@ -807,16 +825,12 @@ function App:startSession()
 				text = string.format("Connected to session '%s' at %s.", details, address),
 			})
 		elseif status == ServeSession.Status.Disconnected then
-			-- A late failure of a session a switch connect already replaced must not touch the new one's state.
-			local replaced = self.serveSession ~= nil and self.serveSession ~= serveSession
-			if not replaced then
-				self.serveSession = nil
-				-- A switch connect that failed before its first diff must not leave its accept rule for the next one.
-				self.studRequest = nil
-				local studError = if details ~= nil then self.studAbortReason or tostring(details) else nil
-				self.studAbortReason = nil
-				self:writeStudStatus({ kind = "disconnected", error = studError })
-			end
+			self.serveSession = nil
+			-- A switch connect that failed before its first diff must not leave its accept rule for the next one.
+			self.studRequest = nil
+			local studError = if details ~= nil then self.studAbortReason or tostring(details) else nil
+			self.studAbortReason = nil
+			self:writeStudStatus({ kind = "disconnected", error = studError })
 			self:releaseSyncLock()
 			self:clearRunningConnectionInfo()
 			self:setState({
@@ -855,6 +869,11 @@ function App:startSession()
 	end)
 
 	serveSession:setConfirmCallback(function(instanceMap, patch, serverInfo)
+		-- A stopped session's initial sync still reaches here (ServeSession:stop doesn't end it); it must not take
+		-- the next connect's accept rule or show a dialog.
+		if self.serveSession ~= serveSession then
+			return "Abort"
+		end
 		-- A connect the door's marker asked for takes its rule from the marker, never the dialog, and only once.
 		local studRequest = self.studRequest
 		if studRequest ~= nil then

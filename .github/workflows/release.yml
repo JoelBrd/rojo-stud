@@ -32,6 +32,13 @@ jobs:
         with:
           version: 'v1.1.0'
 
+      # Stud's door refuses a plugin whose StudSwitch.forkVersion isn't the pinned release, so a tag that
+      # forgot to bump it would ship a plugin the door can't use.
+      - name: Check the plugin's fork version matches the tag
+        run: |
+          want="StudSwitch.forkVersion = \"${GITHUB_REF_NAME#v}\""
+          grep -qxF "$want" plugin/src/StudSwitch.lua || { echo "plugin/src/StudSwitch.lua lacks: $want"; exit 1; }
+
       - name: Build Plugin
         run: rojo build plugin.project.json --output Rojo.rbxm
 
