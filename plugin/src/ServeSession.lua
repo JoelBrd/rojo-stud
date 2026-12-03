@@ -490,6 +490,10 @@ end
 
 function ServeSession:__initialSync(serverInfo)
 	return self.__apiContext:read({ serverInfo.rootInstanceId }):andThen(function(readResponseBody)
+		-- stop() doesn't cancel this read; hydrating a stopped session's cleared instance map would leak its signals.
+		if self.__status == Status.Disconnected then
+			return Promise.reject("The session stopped before its first sync")
+		end
 		-- Tell the API Context that we're up-to-date with the version of
 		-- the tree defined in this response.
 		self.__apiContext:setMessageCursor(readResponseBody.messageCursor)

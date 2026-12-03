@@ -176,8 +176,9 @@ function App:init()
 end
 
 function App:willUnmount()
-	self:endSession()
+	-- First, so a failing endSession can't leave a status object that says the plugin still runs.
 	self:stopStudSwitch()
+	self:endSession()
 
 	self.waypointConnection:Disconnect()
 	self.confirmationBindable:Destroy()
@@ -528,7 +529,10 @@ function App:sendSyncReminder(message: string, shownActions: { string })
 					style = "Solid",
 					layoutOrder = connectIndex,
 					onClick = function()
-						self:startSession()
+						-- The reminder can show after a door connect started a session; a second would orphan it.
+						if self.serveSession == nil then
+							self:startSession()
+						end
 					end,
 				}
 				else nil,
@@ -995,12 +999,14 @@ function App:endSession()
 
 	Log.trace("Disconnecting session")
 
-	-- The session's thread parked on the diff dialog would otherwise wait on until the next dialog's answer.
-	if self.state.appStatus == AppStatus.Confirming then
-		self.confirmationBindable:Fire("Abort")
-	end
+	local confirming = self.state.appStatus == AppStatus.Confirming
 	self.serveSession:stop()
 	self.serveSession = nil
+	-- The session's thread parked on the diff dialog would otherwise wait on until the next dialog's answer. Fired
+	-- after stop(), since under Immediate signals the woken thread runs at once and must see the session stopped.
+	if confirming then
+		self.confirmationBindable:Fire("Abort")
+	end
 	self:setState({
 		appStatus = AppStatus.NotConnected,
 	})
