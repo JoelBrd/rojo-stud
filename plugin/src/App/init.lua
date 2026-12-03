@@ -18,6 +18,7 @@ local Settings = require(Plugin.Settings)
 local strict = require(Plugin.strict)
 local Dictionary = require(Plugin.Dictionary)
 local ServeSession = require(Plugin.ServeSession)
+local StudSwitch = require(Plugin.StudSwitch)
 local ApiContext = require(Plugin.ApiContext)
 local PatchSet = require(Plugin.PatchSet)
 local PatchTree = require(Plugin.PatchTree)
@@ -139,6 +140,7 @@ function App:init()
 
 	if RunService:IsEdit() then
 		self:checkForUpdates()
+		self:startStudSwitch()
 
 		self:startSyncReminderPolling()
 		self.disconnectSyncReminderPollingChanged = Settings:onChanged("syncReminderPolling", function(enabled)
@@ -175,6 +177,7 @@ end
 
 function App:willUnmount()
 	self:endSession()
+	self:stopStudSwitch()
 
 	self.waypointConnection:Disconnect()
 	self.confirmationBindable:Destroy()
@@ -600,6 +603,109 @@ function App:useRunningConnectionInfo()
 	self.setPort(port)
 end
 
+-- Records one event in the switch's status object (see StudSwitch.lua for the attributes).
+function App:writeStudStatus(event)
+	if self.studStatusObject == nil then
+		return
+	end
+	self.studStatus = StudSwitch.status(self.studStatus, event, os.time())
+	for name, value in self.studStatus do
+		self.studStatusObject:SetAttribute(name, value)
+	end
+end
+
+-- Acts on a switch marker the door made in ServerStorage, and destroys it so it runs once.
+function App:onStudMarker(marker: Instance)
+	if marker.Parent ~= ServerStorage then
+		return
+	end
+	local isOpen = marker.Name == StudSwitch.openName
+	if not isOpen and marker.Name ~= StudSwitch.closeName then
+		return
+	end
+	local attributes = marker:GetAttributes()
+	marker:Destroy()
+
+	if isOpen then
+		local request, problem = StudSwitch.readOpen(attributes)
+		if request == nil then
+			Log.warn("Rojo switch refused an open marker: {}", problem)
+			self:writeStudStatus({ kind = "refused", error = "open marker refused: " .. problem })
+			return
+		end
+		-- A connect works from any state, an error or a live session included.
+		if self.serveSession ~= nil then
+			self:endSession()
+		end
+		self.setHost(request.host)
+		self.setPort(request.port)
+		self.studRequest = request
+		self.studAbortReason = nil
+		self:writeStudStatus({ kind = "connecting", nonce = request.nonce })
+		self:startSession()
+	else
+		local _, problem = StudSwitch.readClose(attributes)
+		if problem ~= nil then
+			Log.warn("Rojo switch refused a close marker: {}", problem)
+			self:writeStudStatus({ kind = "refused", error = "close marker refused: " .. problem })
+			return
+		end
+		self.studRequest = nil
+		if self.serveSession ~= nil then
+			self:endSession()
+		end
+		self:writeStudStatus({ kind = "disconnected" })
+	end
+end
+
+-- Starts the switch in the Edit copy only: a playtest's copies keep stock behaviour.
+function App:startStudSwitch()
+	-- A status left by this plugin's last load in this Studio session would show a stale state.
+	local stale = ServerStorage:FindFirstChild(StudSwitch.statusName)
+	if stale then
+		stale:Destroy()
+	end
+	local status = Instance.new("Configuration")
+	status.Name = StudSwitch.statusName
+	status.Archivable = false
+	self.studStatusObject = status
+	self:writeStudStatus({ kind = "heartbeat" })
+	status.Parent = ServerStorage
+
+	-- Deferred, so a marker is never destroyed inside the event that added it.
+	self.studMarkerConnection = ServerStorage.ChildAdded:Connect(function(child)
+		task.defer(function()
+			self:onStudMarker(child)
+		end)
+	end)
+	for _, child in ServerStorage:GetChildren() do
+		task.defer(function()
+			self:onStudMarker(child)
+		end)
+	end
+	self.studHeartbeatThread = task.spawn(function()
+		while true do
+			task.wait(StudSwitch.heartbeatSeconds)
+			self:writeStudStatus({ kind = "heartbeat" })
+		end
+	end)
+end
+
+function App:stopStudSwitch()
+	if self.studMarkerConnection then
+		self.studMarkerConnection:Disconnect()
+		self.studMarkerConnection = nil
+	end
+	if self.studHeartbeatThread then
+		task.cancel(self.studHeartbeatThread)
+		self.studHeartbeatThread = nil
+	end
+	if self.studStatusObject then
+		self.studStatusObject:Destroy()
+		self.studStatusObject = nil
+	end
+end
+
 function App:startSession()
 	local claimedLock, priorOwner = self:claimSyncLock()
 	if not claimedLock then
@@ -690,6 +796,7 @@ function App:startSession()
 			self:setRunningConnectionInfo(baseUrl)
 
 			local address = ("%s:%s"):format(host, port)
+			self:writeStudStatus({ kind = "connected", project = tostring(details), address = address })
 			self:setState({
 				appStatus = AppStatus.Connected,
 				projectName = details,
@@ -700,7 +807,16 @@ function App:startSession()
 				text = string.format("Connected to session '%s' at %s.", details, address),
 			})
 		elseif status == ServeSession.Status.Disconnected then
-			self.serveSession = nil
+			-- A late failure of a session a switch connect already replaced must not touch the new one's state.
+			local replaced = self.serveSession ~= nil and self.serveSession ~= serveSession
+			if not replaced then
+				self.serveSession = nil
+				-- A switch connect that failed before its first diff must not leave its accept rule for the next one.
+				self.studRequest = nil
+				local studError = if details ~= nil then self.studAbortReason or tostring(details) else nil
+				self.studAbortReason = nil
+				self:writeStudStatus({ kind = "disconnected", error = studError })
+			end
 			self:releaseSyncLock()
 			self:clearRunningConnectionInfo()
 			self:setState({
@@ -739,6 +855,20 @@ function App:startSession()
 	end)
 
 	serveSession:setConfirmCallback(function(instanceMap, patch, serverInfo)
+		-- A connect the door's marker asked for takes its rule from the marker, never the dialog, and only once.
+		local studRequest = self.studRequest
+		if studRequest ~= nil then
+			self.studRequest = nil
+			local counts = StudSwitch.countPatch(patch)
+			local decision, reason = StudSwitch.decide(studRequest.accept, counts)
+			self:writeStudStatus({ kind = "firstDiff", counts = counts, accepted = decision == "Accept" })
+			if reason ~= nil then
+				Log.warn("Rojo switch aborted the connect: {}", reason)
+				self.studAbortReason = reason
+			end
+			return decision
+		end
+
 		if PatchSet.isEmpty(patch) then
 			Log.trace("Accepting patch without confirmation because it is empty")
 			return "Accept"

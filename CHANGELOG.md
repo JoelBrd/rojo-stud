@@ -34,6 +34,7 @@ Making a new release? Simply add the new header with the version and date undern
 * LocalizationTables no longer report as changed when nothing changes. ([#1333])
 * Sounds now preloaded correctly. The warning "*ContentId: rbxassetid://203785492 failed due to: Asset type does not match requested type*" is fixed. ([#1351])
 * Fixed `rojo serve` crashing when queued filesystem events refer to paths whose ancestors have already been removed. ([#1319])
+* Fork: the plugin connects and disconnects when a non-archivable `ROJO_STUD_OPEN` or `ROJO_STUD_CLOSE` marker appears in ServerStorage (loopback hosts only), takes that connect's first diff by the marker's rule (`first`: any; `empty`: only an empty one, else it aborts), and keeps a non-archivable `ROJO_STUD_STATUS` object with its state, project, last error, plugin version, first-diff counts and a 5 s heartbeat. For JoelBrd/stud's laptop door.
 
 [#1319]: https://github.com/rojo-rbx/rojo/pull/1319
 [#1333]: https://github.com/rojo-rbx/rojo/pull/1333
