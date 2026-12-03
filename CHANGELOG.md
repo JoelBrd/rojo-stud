@@ -34,10 +34,12 @@ Making a new release? Simply add the new header with the version and date undern
 * LocalizationTables no longer report as changed when nothing changes. ([#1333])
 * Sounds now preloaded correctly. The warning "*ContentId: rbxassetid://203785492 failed due to: Asset type does not match requested type*" is fixed. ([#1351])
 * Fixed `rojo serve` crashing when queued filesystem events refer to paths whose ancestors have already been removed. ([#1319])
+* Fixed serve end-to-end tests intermittently failing on Linux with "Address already in use" by moving their ports below the ephemeral port range. ([stud#3])
 
 [#1319]: https://github.com/rojo-rbx/rojo/pull/1319
 [#1333]: https://github.com/rojo-rbx/rojo/pull/1333
 [#1351]: https://github.com/rojo-rbx/rojo/pull/1351
+[stud#3]: https://github.com/JoelBrd/rojo-stud/pull/3
 
 ## [7.7.1] (October 1st, 2026)
 

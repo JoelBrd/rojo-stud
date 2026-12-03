@@ -304,7 +304,13 @@ pub fn deserialize_msgpack<'a, T: Deserialize<'a>>(
 /// use a random port chosen by the operating system and figure out a good way
 /// to get that port back to the test CLI.
 fn get_port_number() -> usize {
-    static NEXT_PORT_NUMBER: AtomicUsize = AtomicUsize::new(35103);
+    // These ports must stay below Linux's default ephemeral port range
+    // (32768-60999). The kernel picks the local port of outgoing connections,
+    // including the tests' own HTTP requests to earlier servers, from that
+    // range, and such a socket (even one sitting in TIME_WAIT after the test
+    // finishes) makes a later server fail with "Address already in use".
+    // macOS and Windows use 49152-65535, so this range is clear there too.
+    static NEXT_PORT_NUMBER: AtomicUsize = AtomicUsize::new(20103);
 
     NEXT_PORT_NUMBER.fetch_add(1, Ordering::SeqCst)
 }
