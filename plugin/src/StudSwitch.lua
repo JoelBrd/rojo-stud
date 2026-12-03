@@ -82,6 +82,22 @@ function StudSwitch.countPatch(patch)
 	return counts
 end
 
+--[[
+	Why a switch connect must not take this server's info, or nil. A project's `gameId` or `placeId` would make the
+	plugin set the door's place to that game's ids once the first diff is accepted (ServeSession's
+	`__applyGameAndPlaceId`), after the door checked the place is an unpublished one.
+]]
+function StudSwitch.serverProblem(serverInfo)
+	if serverInfo.gameId ~= nil or serverInfo.placeId ~= nil then
+		return string.format(
+			"the project sets gameId %s and placeId %s; a door connect takes only a project that sets neither",
+			tostring(serverInfo.gameId),
+			tostring(serverInfo.placeId)
+		)
+	end
+	return nil
+end
+
 -- Whether a switch connect takes its first diff: "Accept", or "Abort" and the reason the status shows.
 function StudSwitch.decide(accept, counts)
 	if accept == "first" or (counts.add == 0 and counts.update == 0 and counts.remove == 0) then

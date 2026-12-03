@@ -105,6 +105,14 @@ case("accept empty takes an empty diff and aborts any other, naming its counts",
 	assert(string.find(reason, "add 1, update 0, remove 2", 1, true), reason)
 end)
 
+case("a server that sets a game or place id is refused; one that sets neither is not", function()
+	eq(StudSwitch.serverProblem({ projectName = "p" }), nil, "neither")
+	for _, info in { { gameId = 1 }, { placeId = 2 }, { gameId = 1, placeId = 2 } } do
+		local problem = StudSwitch.serverProblem(info)
+		assert(problem ~= nil and string.find(problem, "sets neither", 1, true), tostring(problem))
+	end
+end)
+
 case("the status starts idle and always names the fork version and the time", function()
 	local s = StudSwitch.status(nil, { kind = "heartbeat" }, 100)
 	eq(s.State, "idle", "state")

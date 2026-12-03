@@ -880,6 +880,10 @@ function App:startSession()
 			self.studRequest = nil
 			local counts = StudSwitch.countPatch(patch)
 			local decision, reason = StudSwitch.decide(studRequest.accept, counts)
+			local serverProblem = StudSwitch.serverProblem(serverInfo)
+			if serverProblem ~= nil then
+				decision, reason = "Abort", serverProblem
+			end
 			self:writeStudStatus({ kind = "firstDiff", counts = counts, accepted = decision == "Accept" })
 			if reason ~= nil then
 				Log.warn("Rojo switch aborted the connect: {}", reason)
