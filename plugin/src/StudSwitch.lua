@@ -116,7 +116,8 @@ end
 	The status object's next attributes, from its last ones (nil at the start) and one event:
 	`{ kind = "connecting", nonce = ... }`, `{ kind = "firstDiff", counts = ..., accepted = ... }`,
 	`{ kind = "connected", project = ..., address = ... }`, `{ kind = "disconnected", error = ... }`
-	(error nil for a plain disconnect), `{ kind = "refused", error = ... }` for a marker it couldn't read, or
+	(error nil for a plain disconnect), `{ kind = "refused", error = ..., nonce = ... }` for a marker it couldn't
+	read (its nonce, when that is a string, so the door sees the refusal of its own marker), or
 	`{ kind = "heartbeat" }`. `now` is the Unix time, passed in.
 ]]
 function StudSwitch.status(last, event, now)
@@ -153,6 +154,9 @@ function StudSwitch.status(last, event, now)
 		end
 	elseif kind == "refused" then
 		s.State, s.LastError = "error", event.error
+		if type(event.nonce) == "string" then
+			s.Nonce = event.nonce
+		end
 	elseif kind ~= "heartbeat" then
 		error("StudSwitch.status: unknown event " .. tostring(kind))
 	end

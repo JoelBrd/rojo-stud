@@ -624,22 +624,28 @@ function App:onStudMarker(marker: Instance)
 		return
 	end
 	local attributes = marker:GetAttributes()
+	local archivable = marker.Archivable
 	marker:Destroy()
+	-- A saved place can't hold a door marker, so one in a place file can't connect on every load.
+	if archivable then
+		Log.warn("Rojo switch refused a marker that is archivable")
+		self:writeStudStatus({ kind = "refused", error = "the marker is archivable", nonce = attributes.Nonce })
+		return
+	end
 
 	if isOpen then
 		local request, problem = StudSwitch.readOpen(attributes)
 		if request == nil then
 			Log.warn("Rojo switch refused an open marker: {}", problem)
-			self:writeStudStatus({ kind = "refused", error = "open marker refused: " .. problem })
+			self:writeStudStatus({
+				kind = "refused",
+				error = "open marker refused: " .. problem,
+				nonce = attributes.Nonce,
+			})
 			return
 		end
 		-- A connect works from any state, an error or a live session included.
 		if self.serveSession ~= nil then
-			-- A stopped session's thread parked on the diff dialog would wake at the next dialog's answer and apply
-			-- its stale diff, since ServeSession:stop doesn't end its initial sync; abort it now.
-			if self.state.appStatus == AppStatus.Confirming then
-				self.confirmationBindable:Fire("Abort")
-			end
 			self:endSession()
 		end
 		self.setHost(request.host)
@@ -661,7 +667,11 @@ function App:onStudMarker(marker: Instance)
 		local _, problem = StudSwitch.readClose(attributes)
 		if problem ~= nil then
 			Log.warn("Rojo switch refused a close marker: {}", problem)
-			self:writeStudStatus({ kind = "refused", error = "close marker refused: " .. problem })
+			self:writeStudStatus({
+				kind = "refused",
+				error = "close marker refused: " .. problem,
+				nonce = attributes.Nonce,
+			})
 			return
 		end
 		self.studRequest = nil
@@ -805,10 +815,6 @@ function App:startSession()
 				text = "Connecting to session...",
 			})
 		elseif status == ServeSession.Status.Connected then
-			-- A stopped session whose initial sync was already past its diff can still finish it.
-			if self.serveSession ~= serveSession then
-				return
-			end
 			self.knownProjects[details] = true
 			self:setPriorSyncInfo(host, port, details)
 			self:setRunningConnectionInfo(baseUrl)
@@ -989,6 +995,10 @@ function App:endSession()
 
 	Log.trace("Disconnecting session")
 
+	-- The session's thread parked on the diff dialog would otherwise wait on until the next dialog's answer.
+	if self.state.appStatus == AppStatus.Confirming then
+		self.confirmationBindable:Fire("Abort")
+	end
 	self.serveSession:stop()
 	self.serveSession = nil
 	self:setState({

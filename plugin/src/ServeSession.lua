@@ -198,6 +198,10 @@ function ServeSession:start()
 		:andThen(function(serverInfo)
 			self:setLoadingText("Loading initial data from server...")
 			return self:__initialSync(serverInfo):andThen(function()
+				-- stop() doesn't end an initial sync in flight; a stopped session must not come back as Connected.
+				if self.__status == Status.Disconnected then
+					return nil
+				end
 				self:setLoadingText("Starting sync loop...")
 				self:__setStatus(Status.Connected, serverInfo.projectName)
 				self:__applyGameAndPlaceId(serverInfo)
@@ -527,7 +531,10 @@ function ServeSession:__initialSync(serverInfo)
 			userDecision = self.__userConfirmCallback(self.__instanceMap, catchUpPatch, serverInfo)
 		end
 
-		if userDecision == "Abort" then
+		-- The confirm callback can yield (the diff dialog), and the session may have stopped meanwhile.
+		if self.__status == Status.Disconnected then
+			return Promise.reject("The session stopped before its first diff was applied")
+		elseif userDecision == "Abort" then
 			return Promise.reject("Aborted Rojo sync operation")
 		elseif userDecision == "Reject" then
 			if not self.__twoWaySync then
