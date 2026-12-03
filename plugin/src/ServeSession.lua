@@ -198,6 +198,10 @@ function ServeSession:start()
 		:andThen(function(serverInfo)
 			self:setLoadingText("Loading initial data from server...")
 			return self:__initialSync(serverInfo):andThen(function()
+				-- stop() doesn't end an initial sync in flight; a stopped session must not come back as Connected.
+				if self.__status == Status.Disconnected then
+					return nil
+				end
 				self:setLoadingText("Starting sync loop...")
 				self:__setStatus(Status.Connected, serverInfo.projectName)
 				self:__applyGameAndPlaceId(serverInfo)
@@ -486,6 +490,10 @@ end
 
 function ServeSession:__initialSync(serverInfo)
 	return self.__apiContext:read({ serverInfo.rootInstanceId }):andThen(function(readResponseBody)
+		-- stop() doesn't cancel this read; hydrating a stopped session's cleared instance map would leak its signals.
+		if self.__status == Status.Disconnected then
+			return Promise.reject("The session stopped before its first sync")
+		end
 		-- Tell the API Context that we're up-to-date with the version of
 		-- the tree defined in this response.
 		self.__apiContext:setMessageCursor(readResponseBody.messageCursor)
@@ -527,7 +535,10 @@ function ServeSession:__initialSync(serverInfo)
 			userDecision = self.__userConfirmCallback(self.__instanceMap, catchUpPatch, serverInfo)
 		end
 
-		if userDecision == "Abort" then
+		-- The confirm callback can yield (the diff dialog), and the session may have stopped meanwhile.
+		if self.__status == Status.Disconnected then
+			return Promise.reject("The session stopped before its first diff was applied")
+		elseif userDecision == "Abort" then
 			return Promise.reject("Aborted Rojo sync operation")
 		elseif userDecision == "Reject" then
 			if not self.__twoWaySync then

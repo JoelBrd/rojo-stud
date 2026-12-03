@@ -18,6 +18,7 @@ local Settings = require(Plugin.Settings)
 local strict = require(Plugin.strict)
 local Dictionary = require(Plugin.Dictionary)
 local ServeSession = require(Plugin.ServeSession)
+local StudSwitch = require(Plugin.StudSwitch)
 local ApiContext = require(Plugin.ApiContext)
 local PatchSet = require(Plugin.PatchSet)
 local PatchTree = require(Plugin.PatchTree)
@@ -139,6 +140,7 @@ function App:init()
 
 	if RunService:IsEdit() then
 		self:checkForUpdates()
+		self:startStudSwitch()
 
 		self:startSyncReminderPolling()
 		self.disconnectSyncReminderPollingChanged = Settings:onChanged("syncReminderPolling", function(enabled)
@@ -174,6 +176,8 @@ function App:init()
 end
 
 function App:willUnmount()
+	-- First, so a failing endSession can't leave a status object that says the plugin still runs.
+	self:stopStudSwitch()
 	self:endSession()
 
 	self.waypointConnection:Disconnect()
@@ -525,7 +529,10 @@ function App:sendSyncReminder(message: string, shownActions: { string })
 					style = "Solid",
 					layoutOrder = connectIndex,
 					onClick = function()
-						self:startSession()
+						-- The reminder can show after a door connect started a session; a second would orphan it.
+						if self.serveSession == nil then
+							self:startSession()
+						end
 					end,
 				}
 				else nil,
@@ -598,6 +605,133 @@ function App:useRunningConnectionInfo()
 
 	self.setHost(host)
 	self.setPort(port)
+end
+
+-- Records one event in the switch's status object (see StudSwitch.lua for the attributes).
+function App:writeStudStatus(event)
+	if self.studStatusObject == nil then
+		return
+	end
+	self.studStatus = StudSwitch.status(self.studStatus, event, os.time())
+	for name, value in self.studStatus do
+		self.studStatusObject:SetAttribute(name, value)
+	end
+end
+
+-- Acts on a switch marker the door made in ServerStorage, and destroys it so it runs once.
+function App:onStudMarker(marker: Instance)
+	if marker.Parent ~= ServerStorage then
+		return
+	end
+	local isOpen = marker.Name == StudSwitch.openName
+	if not isOpen and marker.Name ~= StudSwitch.closeName then
+		return
+	end
+	local attributes = marker:GetAttributes()
+	local archivable = marker.Archivable
+	marker:Destroy()
+	-- A saved place can't hold a door marker, so one in a place file can't connect on every load.
+	if archivable then
+		Log.warn("Rojo switch refused a marker that is archivable")
+		self:writeStudStatus({ kind = "refused", error = "the marker is archivable", nonce = attributes.Nonce })
+		return
+	end
+
+	if isOpen then
+		local request, problem = StudSwitch.readOpen(attributes)
+		if request == nil then
+			Log.warn("Rojo switch refused an open marker: {}", problem)
+			self:writeStudStatus({
+				kind = "refused",
+				error = "open marker refused: " .. problem,
+				nonce = attributes.Nonce,
+			})
+			return
+		end
+		-- A connect works from any state, an error or a live session included.
+		if self.serveSession ~= nil then
+			self:endSession()
+		end
+		self.setHost(request.host)
+		self.setPort(request.port)
+		self.studRequest = request
+		self.studAbortReason = nil
+		self:writeStudStatus({ kind = "connecting", nonce = request.nonce })
+		self:startSession()
+		if self.serveSession == nil then
+			-- startSession gave up before making a session (another user holds the sync lock), so no Disconnected
+			-- event will clear the accept rule, and the human's next connect must not take it.
+			self.studRequest = nil
+			self:writeStudStatus({
+				kind = "refused",
+				error = "the connect didn't start: another user holds the sync lock",
+			})
+		end
+	else
+		local _, problem = StudSwitch.readClose(attributes)
+		if problem ~= nil then
+			Log.warn("Rojo switch refused a close marker: {}", problem)
+			self:writeStudStatus({
+				kind = "refused",
+				error = "close marker refused: " .. problem,
+				nonce = attributes.Nonce,
+			})
+			return
+		end
+		self.studRequest = nil
+		if self.serveSession ~= nil then
+			self:endSession()
+		end
+		self:writeStudStatus({ kind = "disconnected" })
+	end
+end
+
+-- Starts the switch in the Edit copy only: a playtest's copies keep stock behaviour.
+function App:startStudSwitch()
+	-- A status left by this plugin's last load in this Studio session would show a stale state.
+	local stale = ServerStorage:FindFirstChild(StudSwitch.statusName)
+	if stale then
+		stale:Destroy()
+	end
+	local status = Instance.new("Configuration")
+	status.Name = StudSwitch.statusName
+	status.Archivable = false
+	self.studStatusObject = status
+	self:writeStudStatus({ kind = "heartbeat" })
+	status.Parent = ServerStorage
+
+	-- Deferred, so a marker is never destroyed inside the event that added it.
+	self.studMarkerConnection = ServerStorage.ChildAdded:Connect(function(child)
+		task.defer(function()
+			self:onStudMarker(child)
+		end)
+	end)
+	for _, child in ServerStorage:GetChildren() do
+		task.defer(function()
+			self:onStudMarker(child)
+		end)
+	end
+	self.studHeartbeatThread = task.spawn(function()
+		while true do
+			task.wait(StudSwitch.heartbeatSeconds)
+			self:writeStudStatus({ kind = "heartbeat" })
+		end
+	end)
+end
+
+function App:stopStudSwitch()
+	if self.studMarkerConnection then
+		self.studMarkerConnection:Disconnect()
+		self.studMarkerConnection = nil
+	end
+	if self.studHeartbeatThread then
+		task.cancel(self.studHeartbeatThread)
+		self.studHeartbeatThread = nil
+	end
+	if self.studStatusObject then
+		self.studStatusObject:Destroy()
+		self.studStatusObject = nil
+	end
 end
 
 function App:startSession()
@@ -690,6 +824,7 @@ function App:startSession()
 			self:setRunningConnectionInfo(baseUrl)
 
 			local address = ("%s:%s"):format(host, port)
+			self:writeStudStatus({ kind = "connected", project = tostring(details), address = address })
 			self:setState({
 				appStatus = AppStatus.Connected,
 				projectName = details,
@@ -701,6 +836,11 @@ function App:startSession()
 			})
 		elseif status == ServeSession.Status.Disconnected then
 			self.serveSession = nil
+			-- A switch connect that failed before its first diff must not leave its accept rule for the next one.
+			self.studRequest = nil
+			local studError = if details ~= nil then self.studAbortReason or tostring(details) else nil
+			self.studAbortReason = nil
+			self:writeStudStatus({ kind = "disconnected", error = studError })
 			self:releaseSyncLock()
 			self:clearRunningConnectionInfo()
 			self:setState({
@@ -739,6 +879,29 @@ function App:startSession()
 	end)
 
 	serveSession:setConfirmCallback(function(instanceMap, patch, serverInfo)
+		-- A stopped session's initial sync still reaches here (ServeSession:stop doesn't end it); it must not take
+		-- the next connect's accept rule or show a dialog.
+		if self.serveSession ~= serveSession then
+			return "Abort"
+		end
+		-- A connect the door's marker asked for takes its rule from the marker, never the dialog, and only once.
+		local studRequest = self.studRequest
+		if studRequest ~= nil then
+			self.studRequest = nil
+			local counts = StudSwitch.countPatch(patch)
+			local decision, reason = StudSwitch.decide(studRequest.accept, counts)
+			local serverProblem = StudSwitch.serverProblem(serverInfo)
+			if serverProblem ~= nil then
+				decision, reason = "Abort", serverProblem
+			end
+			self:writeStudStatus({ kind = "firstDiff", counts = counts, accepted = decision == "Accept" })
+			if reason ~= nil then
+				Log.warn("Rojo switch aborted the connect: {}", reason)
+				self.studAbortReason = reason
+			end
+			return decision
+		end
+
 		if PatchSet.isEmpty(patch) then
 			Log.trace("Accepting patch without confirmation because it is empty")
 			return "Accept"
@@ -836,8 +999,14 @@ function App:endSession()
 
 	Log.trace("Disconnecting session")
 
+	local confirming = self.state.appStatus == AppStatus.Confirming
 	self.serveSession:stop()
 	self.serveSession = nil
+	-- The session's thread parked on the diff dialog would otherwise wait on until the next dialog's answer. Fired
+	-- after stop(), since under Immediate signals the woken thread runs at once and must see the session stopped.
+	if confirming then
+		self.confirmationBindable:Fire("Abort")
+	end
 	self:setState({
 		appStatus = AppStatus.NotConnected,
 	})
